@@ -4,7 +4,6 @@ import (
 	acsl "gpma/framework/gosl/front/generated/grammar/acsl"
 	specir "gpma/framework/gosl/ir"
 	"strconv"
-	"strings"
 
 	"github.com/antlr4-go/antlr/v4"
 	log "github.com/sirupsen/logrus"
@@ -67,21 +66,17 @@ func (b *ACSLBuilder) VisitAssigns_clause(ctx *acsl.Assigns_clauseContext) inter
 	if ctx == nil {
 		return specir.LocationSet{}
 	}
-	log.Debug("VisitAssigns_clause text:", ctx.GetText())
-	txt := ctx.GetText()
+	return b.locations(ctx.Locations(), b.blockSpan(ctx))
+}
 
-	// \nothing
-	if strings.Contains(txt, `\nothing`) {
-		return specir.LocationSet{Kind: specir.LocSetNothing, Specified: true}
+func (b *ACSLBuilder) locations(ctx acsl.ILocationsContext, span specir.Span) specir.LocationSet {
+	set := specir.LocationSet{Specified: true, Span: span}
+	for _, location := range ctx.AllLocation() {
+		set.Kind = specir.LocSetVars
+		set.Terms = append(set.Terms, b.tsetToExpr(location.Tset()))
 	}
-
-	// collecting identifiers. TODO
-	vars := collectIdentifiers(ctx)
-	if len(vars) == 0 {
-		// fallback
-		return specir.LocationSet{Kind: specir.LocSetVars, Specified: true, Vars: []string{txt}}
-	}
-	return specir.LocationSet{Kind: specir.LocSetVars, Specified: true, Vars: unique(vars)}
+	set.Vars = unique(collectIdentifiers(ctx))
+	return set
 }
 
 // subtree walk and collecting Identifier tokens TODO
@@ -681,6 +676,10 @@ func (b *ACSLBuilder) VisitUnary_op_term(ctx *acsl.Unary_op_termContext) interfa
 	var op specir.UnaryOp
 
 	switch opCtx.GetText() {
+	case "*":
+		op = specir.UnaryDeref
+	case "&":
+		op = specir.UnaryAddr
 	case "!":
 		op = specir.UnaryNot
 

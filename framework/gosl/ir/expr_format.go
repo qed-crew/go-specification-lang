@@ -123,6 +123,10 @@ func (op UnaryOp) String() string {
 		return "+"
 	case UnaryMinus:
 		return "-"
+	case UnaryDeref:
+		return "*"
+	case UnaryAddr:
+		return "&"
 	case UnaryNot:
 		return "!"
 	default:

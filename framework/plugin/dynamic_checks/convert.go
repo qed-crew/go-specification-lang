@@ -287,6 +287,9 @@ func convertExpr(conv exprConverter, expr specir.Expr) ast.Expr {
 			Args: []ast.Expr{conv.Convert(e.Expr)},
 		}
 	case *specir.ExprUnary:
+		if e.Op == specir.UnaryDeref {
+			return &ast.StarExpr{X: conv.Convert(e.Expr)}
+		}
 		return &ast.UnaryExpr{
 			Op: convertUnaryOp(e.Op),
 			X:  conv.Convert(e.Expr),
@@ -441,6 +444,8 @@ func convertUnaryOp(op specir.UnaryOp) token.Token {
 		return token.ADD
 	case specir.UnaryMinus:
 		return token.SUB
+	case specir.UnaryAddr:
+		return token.AND
 	case specir.UnaryNot:
 		return token.NOT
 	default:

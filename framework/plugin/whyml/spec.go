@@ -14,13 +14,14 @@ import (
 // ACSL. Go integer values are translated to int as well.
 
 type specCtx struct {
-	scope    *scope
-	bound    *boundScope
-	results  []string     // names of \result, \result_1, ...
-	resTypes []types.Type // their Go types
-	post     bool         // \result and \old are allowed
-	loop     bool         // \old (function entry) is allowed
-	inOld    bool         // inside \old(...)
+	assertion bool // use the explicit entry label for old inside the body
+	scope     *scope
+	bound     *boundScope
+	results   []string     // names of \result, \result_1, ...
+	resTypes  []types.Type // their Go types
+	post      bool         // \result and \old are allowed
+	loop      bool         // \old (function entry) is allowed
+	inOld     bool         // inside \old(...)
 }
 
 type boundScope struct {
@@ -45,13 +46,17 @@ const (
 	sInt  skind = iota // mathematical integer
 	sBool              // bool term
 	sProp              // formula
-	sGo                // value of a Go type (see goTyp)
+	sNil
+	sGo // value of a Go type (see goTyp)
 )
 
 type sval struct {
-	s     string
-	kind  skind
-	goTyp types.Type
+	s        string
+	kind     skind
+	goTyp    types.Type
+	addr     string // typed address of a storage location, when addressable
+	guard    string // definedness of the path to this location
+	snapshot bool   // old slice arguments of permutation predicates
 }
 
 func (t *translator) specErr(e specir.Expr, format string, args ...interface{}) {
@@ -116,6 +121,8 @@ func (t *translator) term(e specir.Expr, c *specCtx) sval {
 	switch e := e.(type) {
 	case *specir.ExprLiteral:
 		switch e.Kind {
+		case specir.LitNull:
+			return sval{kind: sNil}
 		case specir.LitBool:
 			if e.Bool {
 				return sval{s: "True", kind: sBool}
@@ -132,6 +139,9 @@ func (t *translator) term(e specir.Expr, c *specCtx) sval {
 	case *specir.ExprVar:
 		return t.specVar(e, c)
 	case *specir.ExprResult:
+		if c.inOld {
+			t.specErr(e, `\result has no value at function entry`)
+		}
 		if !c.post {
 			t.specErr(e, `\result is only allowed in ensures clauses`)
 		}
@@ -140,24 +150,34 @@ func (t *translator) term(e specir.Expr, c *specCtx) sval {
 		}
 		return sval{s: c.results[e.Index], kind: sGo, goTyp: c.resTypes[e.Index]}
 	case *specir.ExprOld:
-		if !c.post && !c.loop {
-			t.specErr(e, `\old is only allowed in ensures clauses and loop invariants`)
+		if !c.post && !c.loop && !c.assertion {
+			t.specErr(e, `\old is only allowed in postconditions, assertions and loop invariants`)
 		}
 		inner := *c
 		inner.inOld = true
 		v := t.term(e.Inner, &inner)
-		v.s = "(old " + v.s + ")"
-		return v
-	case *specir.ExprIndex:
-		base := t.term(e.Base, c)
-		elem, ok := sliceElem(base.goTyp)
-		if base.kind != sGo || !ok {
-			t.specErr(e, "indexing requires a slice in %s", specir.Format(e))
+		if c.assertion {
+			t.fn.entryLabel = true
+			v.s = "((" + v.s + ") at GoEntry)"
+		} else if v.kind != sGo || strings.Contains(v.s, "go_h") || !containsReference(v.goTyp) {
+			v.s = "(old " + v.s + ")"
 		}
-		idx := t.asInt(t.term(e.Index, c), e.Index)
-		return sval{s: base.s + "[" + idx + "]", kind: sGo, goTyp: elem}
+		v.snapshot = true
+		return v
+	case *specir.ExprSelector:
+		return t.specSelector(e, c)
+	case *specir.ExprIndex:
+		return t.specIndex(e, c)
 	case *specir.ExprUnary:
 		switch e.Op {
+		case specir.UnaryDeref:
+			return t.specDeref(t.term(e.Expr, c), e)
+		case specir.UnaryAddr:
+			v := t.term(e.Expr, c)
+			if v.addr == "" {
+				t.specErr(e, "location is not addressable")
+			}
+			return sval{kind: sGo, goTyp: types.NewPointer(v.goTyp), s: "(Some " + v.addr + ")", guard: v.guard}
 		case specir.UnaryNot:
 			return sval{s: "(not " + t.pred(e.Expr, c) + ")", kind: sProp}
 		case specir.UnaryMinus:
@@ -199,15 +219,23 @@ func (t *translator) specVar(e *specir.ExprVar, c *specCtx) sval {
 	}
 	if v := c.scope.lookup(e.Name); v != nil {
 		name := v.name
+		addr := ""
+		if v.cell != nil {
+			addr = name
+			name = v.cell.load(addr)
+		}
 		if c.inOld {
 			switch {
 			case v.entry != "":
 				name = v.entry // value passed by the caller
-			case v.mutable:
+			case v.mutable || v.cell != nil:
 				t.specErr(e, `\old(%s): local variables have no value at function entry`, e.Name)
 			}
 		}
-		return sval{s: name, kind: sGo, goTyp: v.typ}
+		return sval{s: name, kind: sGo, goTyp: v.typ, addr: addr}
+	}
+	if e.Name == "nil" {
+		return sval{kind: sNil}
 	}
 	// a package-level integer constant
 	if cnst := t.lookupConst(e.Name); cnst != nil {
@@ -247,6 +275,11 @@ func (t *translator) specBinary(e *specir.ExprBinary, c *specCtx) sval {
 		eq, neq := "=", "<>"
 		var ls, rs string
 		switch {
+		case l.kind == sNil || r.kind == sNil:
+			if l.kind == sNil {
+				l, r = r, l
+			}
+			ls, rs = t.specPointer(l, e), "None"
 		case t.isNumeric(l) && t.isNumeric(r):
 			ls, rs = t.asInt(l, e.Left), t.asInt(r, e.Right)
 		case t.isBoolean(l) && t.isBoolean(r):
@@ -257,6 +290,23 @@ func (t *translator) specBinary(e *specir.ExprBinary, c *specCtx) sval {
 			}
 			return sval{s: p, kind: sProp}
 		case l.kind == sGo && r.kind == sGo && types.Identical(l.goTyp, r.goTyp):
+			if _, ok := sliceElem(l.goTyp); ok {
+				t.specErr(e, "slices can only be compared to nil")
+			}
+			if ambiguousEquality(l.goTyp) {
+				t.specErr(e, "comparison of pointers to zero-size variables is implementation-dependent")
+			}
+			if !types.Comparable(l.goTyp) {
+				t.specErr(e, "type %s is not comparable", l.goTyp)
+			}
+			switch l.goTyp.Underlying().(type) {
+			case *types.Array, *types.Struct:
+				p := t.valueEquality(l.goTyp, l.s, r.s, 0)
+				if e.Op == specir.OpNeq {
+					p = "(not " + p + ")"
+				}
+				return sval{kind: sProp, s: p}
+			}
 			ls, rs = l.s, r.s
 		default:
 			t.specErr(e, "cannot compare the operands of %s", specir.Format(e))
@@ -304,12 +354,8 @@ var specBuiltins = map[string]struct {
 }
 
 func (t *translator) specCall(e *specir.ExprCall, c *specCtx) sval {
-	if e.Name == "len" && len(e.Args) == 1 {
-		a := t.term(e.Args[0], c)
-		if _, ok := sliceElem(a.goTyp); a.kind != sGo || !ok {
-			t.specErr(e, "len expects a slice")
-		}
-		return sval{s: "(length " + a.s + ")", kind: sInt}
+	if v, ok := t.memoryCall(e, c); ok {
+		return v
 	}
 	args := make([]string, len(e.Args))
 	argVals := make([]sval, len(e.Args))
@@ -321,8 +367,19 @@ func (t *translator) specCall(e *specir.ExprCall, c *specCtx) sval {
 			t.specErr(e, "%s expects %d arguments", e.Name, b.arity)
 		}
 		for i, v := range argVals {
-			if _, isSlice := sliceElem(v.goTyp); v.kind == sGo && isSlice {
-				args[i] = v.s
+			if i < 2 {
+				if v.kind != sGo {
+					t.specErr(e, "expected a slice")
+				}
+				if _, ok := sliceElem(v.goTyp); !ok {
+					t.specErr(e, "expected a slice")
+				}
+				t.mem.permutation = true
+				h := "go_h"
+				if v.snapshot {
+					h = c.entryHeap()
+				}
+				args[i] = "(go_view " + t.layout(v.goTyp, nil).data(h, v.s) + " " + v.s + ")"
 			} else {
 				args[i] = t.asInt(v, e.Args[i])
 			}

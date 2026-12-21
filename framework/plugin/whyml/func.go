@@ -3,7 +3,6 @@ package whyml
 import (
 	"fmt"
 	"go/ast"
-	"go/token"
 	"go/types"
 	"strings"
 
@@ -12,9 +11,11 @@ import (
 
 // varInfo is a Go variable visible to the translation.
 type varInfo struct {
-	name    string // WhyML name
-	typ     types.Type
-	mutable bool // bound with `let ref`
+	perIteration bool   // a Go 1.22 for-init variable with observable identity
+	name         string // WhyML name
+	typ          types.Type
+	cell         *layout // promoted local, name denotes its address
+	mutable      bool    // bound with `let ref`
 	// entry, for a parameter assigned in the body, is the WhyML parameter
 	// holding the value passed by the caller; name is then a local `ref`.
 	entry string
@@ -37,23 +38,27 @@ func (s *scope) lookup(name string) *varInfo {
 
 // target is a statement that `break` or `continue` may refer to.
 type target struct {
-	isLoop   bool
-	label    string
-	hasPost  bool // a for loop with a post statement
-	breakExc string
-	contExc  string
+	exitChecks []string // loop frame on control transfers that skip the back edge
+	isLoop     bool
+	label      string
+	hasPost    bool // a for loop with a post statement
+	breakExc   string
+	contExc    string
 }
 
 type funcState struct {
-	decl     *funcDecl
-	vars     map[types.Object]*varInfo
-	used     map[string]bool
-	scope    *scope
-	targets  []*target
-	results  []*varInfo // named results, nil if unnamed
-	resTypes []types.Type
-	assigned map[types.Object]bool
-	tmp      int
+	entryLabel         bool
+	iteration          map[types.Object]bool
+	reads              *frame
+	decl               *funcDecl
+	vars               map[types.Object]*varInfo
+	used               map[string]bool
+	scope              *scope
+	targets            []*target
+	results            []*varInfo // named results, nil if unnamed
+	resTypes           []types.Type
+	assigned, promoted map[types.Object]bool
+	tmp                int
 }
 
 func (t *translator) fresh(base string) string {
@@ -83,8 +88,9 @@ func (t *translator) declare(id *ast.Ident, obj types.Object) *varInfo {
 		typ:     obj.Type(),
 		mutable: t.fn.assigned[obj],
 	}
-	if _, isSlice := sliceElem(obj.Type()); isSlice && v.mutable {
-		t.unsupported(id, "reassigning slice variable %s is not supported", id.Name)
+	if t.fn.promoted[obj] || t.mem.specCells[obj] {
+		v.perIteration = t.fn.iteration[obj]
+		v.cell = t.layout(obj.Type(), id)
 	}
 	t.fn.vars[obj] = v
 	if id.Name != "_" {
@@ -106,42 +112,6 @@ func (t *translator) varOf(id *ast.Ident) *varInfo {
 	}
 	t.unsupported(id, "identifier %s is not supported here", id.Name)
 	return nil
-}
-
-// assignedObjects returns the local variables that are assigned after their
-// declaration; they become `let ref` variables.
-func (t *translator) assignedObjects(body *ast.BlockStmt) map[types.Object]bool {
-	res := map[types.Object]bool{}
-	mark := func(e ast.Expr) {
-		if id, ok := ast.Unparen(e).(*ast.Ident); ok {
-			if obj := t.info.Uses[id]; obj != nil {
-				res[obj] = true
-			}
-		}
-	}
-	ast.Inspect(body, func(n ast.Node) bool {
-		switch n := n.(type) {
-		case *ast.AssignStmt:
-			for _, l := range n.Lhs {
-				mark(l) // for `:=`, only redeclared variables are in Uses
-			}
-		case *ast.IncDecStmt:
-			mark(n.X)
-		case *ast.RangeStmt:
-			if n.Tok == token.ASSIGN {
-				if n.Key != nil {
-					mark(n.Key)
-				}
-				if n.Value != nil {
-					mark(n.Value)
-				}
-			}
-		case *ast.FuncLit:
-			t.unsupported(n, "function literals are not supported")
-		}
-		return true
-	})
-	return res
 }
 
 // kwPlaceholder starts a translated function; funcGroup replaces it with
@@ -166,11 +136,12 @@ func (t *translator) function(f *funcDecl, diverges bool) (out string) {
 
 	sig := f.obj.Type().(*types.Signature)
 	fs := &funcState{
-		decl:     f,
-		vars:     map[types.Object]*varInfo{},
-		used:     map[string]bool{},
-		assigned: t.assignedObjects(f.decl.Body),
+		decl:      f,
+		iteration: map[types.Object]bool{},
+		vars:      map[types.Object]*varInfo{},
+		used:      map[string]bool{},
 	}
+	fs.assigned, fs.promoted = t.storage(f.decl.Body)
 	t.fn = fs
 	defer func() { t.fn = nil }()
 	t.pushScope()
@@ -178,7 +149,10 @@ func (t *translator) function(f *funcDecl, diverges bool) (out string) {
 	var header strings.Builder
 	fmt.Fprintf(&header, "%s %s", kwPlaceholder, f.name)
 
-	var prologue []string
+	if t.mem.heap[f.obj] {
+		header.WriteString(" (ref go_h: go_heap)")
+	}
+	var prologue, contract []string
 	var params []*ast.Ident
 	for _, field := range f.decl.Type.Params.List {
 		if len(field.Names) == 0 {
@@ -193,12 +167,15 @@ func (t *translator) function(f *funcDecl, diverges bool) (out string) {
 		pv := sig.Params().At(i)
 		v := t.declare(id, pv)
 		fmt.Fprintf(&header, " (%s: %s)", v.name, t.whyType(pv.Type(), id))
+		if live := t.layout(pv.Type(), id).live(v.name); live != "" {
+			contract = append(contract, "requires { [@expl:allocated input] "+live+" }")
+		}
 		entryScope.names[id.Name] = &varInfo{name: v.name, typ: v.typ}
-		if v.mutable {
+		if v.mutable || v.cell != nil {
 			// Go parameters are mutable local variables.
 			v.entry = v.name
 			v.name = t.fresh(v.name)
-			prologue = append(prologue, fmt.Sprintf("let ref %s = %s in", v.name, v.entry))
+			prologue = append(prologue, v.bind(v.entry))
 		}
 	}
 	if len(params) == 0 {
@@ -229,11 +206,9 @@ func (t *translator) function(f *funcDecl, diverges bool) (out string) {
 		for _, field := range f.decl.Type.Results.List {
 			for _, id := range field.Names {
 				obj := t.info.Defs[id]
-				v := &varInfo{name: t.fresh(lident(id.Name)), typ: obj.Type(), mutable: true}
-				fs.vars[obj] = v
+				v := t.declare(id, obj)
 				fs.results = append(fs.results, v)
-				t.fn.scope.names[id.Name] = v
-				prologue = append(prologue, fmt.Sprintf("let ref %s = %s in", v.name, t.zeroValue(obj.Type(), id)))
+				prologue = append(prologue, v.bind(t.zeroValue(obj.Type(), id)))
 				if id.Name != "_" {
 					// In postconditions, a named result denotes the returned value.
 					resultScope.names[id.Name] = &varInfo{name: resultName(res.Len(), i), typ: obj.Type()}
@@ -247,7 +222,7 @@ func (t *translator) function(f *funcDecl, diverges bool) (out string) {
 		resultNames = append(resultNames, resultName(res.Len(), i))
 	}
 
-	var contract []string
+	var writes *frame
 	if info := t.astData.TryGetNodeInfo(f.decl); info != nil && info.FuncContract != nil {
 		fc := info.FuncContract
 		pre := &specCtx{scope: entryScope}
@@ -263,8 +238,24 @@ func (t *translator) function(f *funcDecl, diverges bool) (out string) {
 				contract = append(contract, "ensures { "+p+" }")
 			}
 		}
-		if fc.Assigns.Kind != specir.LocSetNothing || len(fc.Assigns.Vars) > 0 {
-			t.warn(f.decl, "assigns clauses are not translated; Why3 computes the written locations itself")
+		if len(fc.Behaviors) > 0 {
+			t.unsupported(f.decl, "named behaviors are not supported")
+		}
+		fs.reads = t.frame(fc.Reads, entryScope)
+		fs.entryLabel = fs.reads != nil && t.mem.heap[f.obj]
+		writes = t.frame(fc.Assigns, entryScope)
+	}
+	if t.mem.heap[f.obj] {
+		source, kind := t.loc(f.decl.Name), "inferred frame"
+		if writes == nil {
+			writes = t.inferredFrame(entryScope)
+		} else {
+			source, kind = t.specLoc(writes.span), "assigns"
+		}
+		if writes != nil {
+			contract = append(contract, "ensures { "+source+" [@expl:"+kind+"] "+t.frameCondition(writes, "")+" }")
+		} else {
+			contract = append(contract, "ensures { [@expl:monotone allocation] (old go_h).go_next <= go_h.go_next }")
 		}
 	}
 	if diverges {
@@ -280,6 +271,9 @@ func (t *translator) function(f *funcDecl, diverges bool) (out string) {
 		sb.WriteString("  " + c + "\n")
 	}
 	sb.WriteString("=\n")
+	if fs.entryLabel {
+		sb.WriteString("  label GoEntry in\n")
+	}
 	for _, l := range prologue {
 		sb.WriteString("  " + l + "\n")
 	}

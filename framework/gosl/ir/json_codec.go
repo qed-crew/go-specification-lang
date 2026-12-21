@@ -535,6 +535,42 @@ func (d *LogicDecl) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (s LocationSet) MarshalJSON() ([]byte, error) {
+	type plain LocationSet
+	var terms []*exprJSON
+	for _, term := range s.Terms {
+		e, err := marshalExpr(term)
+		if err != nil {
+			return nil, err
+		}
+		terms = append(terms, e)
+	}
+	return json.Marshal(struct {
+		plain
+		Terms []*exprJSON `json:"terms,omitempty"`
+	}{plain(s), terms})
+}
+
+func (s *LocationSet) UnmarshalJSON(data []byte) error {
+	type plain LocationSet
+	var decoded struct {
+		plain
+		Terms []*exprJSON `json:"terms,omitempty"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*s = LocationSet(decoded.plain)
+	for _, term := range decoded.Terms {
+		e, err := unmarshalExpr(term)
+		if err != nil {
+			return err
+		}
+		s.Terms = append(s.Terms, e)
+	}
+	return nil
+}
+
 // FuncContract includes Expr through Requires/Ensures (NamedPredicate already handled).
 func (c FuncContract) MarshalJSON() ([]byte, error) {
 	type alias struct {
@@ -545,6 +581,7 @@ func (c FuncContract) MarshalJSON() ([]byte, error) {
 		Ensures      []NamedPredicate `json:"ensures,omitempty"`
 		Behaviors    []Behavior       `json:"behaviors,omitempty"`
 		Assigns      LocationSet      `json:"assigns"`
+		Reads        LocationSet      `json:"reads"`
 	}
 	return json.Marshal(alias{
 		FuncName:     c.FuncName,
@@ -554,6 +591,7 @@ func (c FuncContract) MarshalJSON() ([]byte, error) {
 		Ensures:      c.Ensures,
 		Behaviors:    c.Behaviors,
 		Assigns:      c.Assigns,
+		Reads:        c.Reads,
 	})
 }
 
@@ -566,6 +604,7 @@ func (c *FuncContract) UnmarshalJSON(data []byte) error {
 		Ensures      []NamedPredicate `json:"ensures,omitempty"`
 		Behaviors    []Behavior       `json:"behaviors,omitempty"`
 		Assigns      LocationSet      `json:"assigns"`
+		Reads        LocationSet      `json:"reads"`
 	}
 	var a alias
 	if err := json.Unmarshal(data, &a); err != nil {
@@ -578,6 +617,7 @@ func (c *FuncContract) UnmarshalJSON(data []byte) error {
 	c.Ensures = a.Ensures
 	c.Behaviors = a.Behaviors
 	c.Assigns = a.Assigns
+	c.Reads = a.Reads
 	return nil
 }
 
