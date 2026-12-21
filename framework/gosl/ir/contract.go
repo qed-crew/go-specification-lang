@@ -19,7 +19,6 @@ type LocationSetKind int
 const (
 	LocSetNothing LocationSetKind = iota // \nothing
 	LocSetVars                           // assigns x, y;
-	// TODO: assignes a[0...n-1], etc.
 )
 
 // LocationSet - assigns / loop assigns
@@ -29,9 +28,11 @@ type LocationSet struct {
 	// used when a contract has no assigns clause at all.
 	Specified bool `json:"specified,omitempty"`
 
-	// if Kind == LocSetNothing then Vars is empty. Ex: \nothinf
-	// Vars используется, если Kind == LocSetVars
-	Vars []string // if Kind == LocSetVars. Ex: assigns i, counted;
+	// Terms preserves the complete locations for backends that distinguish
+	// *p, p.f and a[i]. Vars is the legacy flattened identifier list.
+	Terms []Expr   `json:"-"`
+	Span  Span     `json:"span,omitempty"`
+	Vars  []string // if Kind == LocSetVars. Ex: assigns i, counted;
 }
 
 // Behavior is a named function-contract case guarded by its assumes clauses.
@@ -45,6 +46,7 @@ type Behavior struct {
 	Requires []NamedPredicate `json:"requires,omitempty"`
 	Ensures  []NamedPredicate `json:"ensures,omitempty"`
 	Assigns  LocationSet      `json:"assigns"`
+	Reads    LocationSet      `json:"reads"`
 }
 
 // ===== GOSL (ACSL) Contract type =====
@@ -69,6 +71,7 @@ type FuncContract struct {
 
 	// assigns locations. Ex: assigns \nothing;
 	Assigns LocationSet
+	Reads   LocationSet
 }
 
 // ===== GOSL (ACSL) Loop invariant type =====

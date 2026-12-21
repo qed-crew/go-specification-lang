@@ -1,6 +1,8 @@
 package front
 
 import (
+	"fmt"
+
 	acsl "gpma/framework/gosl/front/generated/grammar/acsl"
 	specir "gpma/framework/gosl/ir"
 
@@ -16,6 +18,7 @@ type ACSLBuilder struct {
 	currFunc   *specir.FuncContract
 	currLoop   *specir.LoopSpec
 	currAssert *specir.AssertSpec
+	err        error
 }
 
 func newACSLBuilder(mod *specir.SpecModule, block RawSpecBlock) *ACSLBuilder {
@@ -140,7 +143,7 @@ func (b *ACSLBuilder) BuildFromAcslComment(tree acsl.IAcsl_commentContext) error
 	// 	log.Debug("ACSLBuilder implements acsl.ACSLVisitor")
 	// }
 	_ = b.Visit(tree.(antlr.ParseTree))
-	return nil
+	return b.err
 }
 
 func (b *ACSLBuilder) Visit(t antlr.ParseTree) interface{} {
@@ -148,4 +151,16 @@ func (b *ACSLBuilder) Visit(t antlr.ParseTree) interface{} {
 		return nil
 	}
 	return t.Accept(b)
+}
+
+// A repeated frame used to discard the first clause, silently weakening
+// contracts such as "assigns \nothing; writes *p;".
+func (b *ACSLBuilder) setFrame(dst *specir.LocationSet, set specir.LocationSet, kind string) {
+	if dst.Specified {
+		if b.err == nil {
+			b.err = fmt.Errorf("duplicate %s clause at offset %d, combine locations in one clause", kind, set.Span.Start)
+		}
+		return
+	}
+	*dst = set
 }

@@ -61,13 +61,15 @@ type ExprCast struct {
 
 func (*ExprCast) exprNode() {}
 
-// UnaryOp - unary-op ::= + | - | !
+// UnaryOp - unary-op ::= + | - | ! | * | &
 type UnaryOp int
 
 const (
 	UnaryPlus UnaryOp = iota
 	UnaryMinus
 	UnaryNot
+	UnaryDeref
+	UnaryAddr
 )
 
 type ExprUnary struct {

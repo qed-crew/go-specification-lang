@@ -33,6 +33,13 @@ string
     : StringLiteral+
     ;
 
+// The imported C lexer accepts "0." as a float. Leave both dots of
+// an ACSL interval (a[0..n-1]) for the range token.
+fragment FractionalConstant
+    : DigitSequence? '.' DigitSequence
+    | DigitSequence '.' {p.GetInputStream().LA(1) != '.'}?
+    ;
+
 // term.tex
 literal
     : '\\true'                                          # true_constant
@@ -293,7 +300,7 @@ report_clause
     ;
 
 assigns_clause
-    : 'assigns' locations ';'
+    : ('assigns' | 'writes' | 'reads') locations ';'
     ;
 
 // Author's additions: 'forks' clause

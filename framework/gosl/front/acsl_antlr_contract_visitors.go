@@ -49,7 +49,11 @@ func (b *ACSLBuilder) VisitSimple_clause(ctx *acsl.Simple_clauseContext) interfa
 	if ac := ctx.Assigns_clause(); ac != nil {
 		ls, ok := b.Visit(ac).(specir.LocationSet)
 		if ok {
-			b.currFunc.Assigns = ls
+			if ac.GetStart().GetText() == "reads" {
+				b.setFrame(&b.currFunc.Reads, ls, "reads")
+			} else {
+				b.setFrame(&b.currFunc.Assigns, ls, "assigns/writes")
+			}
 		}
 		return nil
 	}
@@ -128,7 +132,11 @@ func (b *ACSLBuilder) VisitNamed_behavior(ctx *acsl.Named_behaviorContext) inter
 		if assigns := clause.Assigns_clause(); assigns != nil {
 			locations, ok := b.Visit(assigns).(specir.LocationSet)
 			if ok {
-				behavior.Assigns = locations
+				if assigns.GetStart().GetText() == "reads" {
+					b.setFrame(&behavior.Reads, locations, "reads")
+				} else {
+					b.setFrame(&behavior.Assigns, locations, "assigns/writes")
+				}
 			}
 		}
 	}

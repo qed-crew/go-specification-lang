@@ -3,7 +3,6 @@ package front
 import (
 	acsl "gpma/framework/gosl/front/generated/grammar/acsl"
 	specir "gpma/framework/gosl/ir"
-	"strings"
 
 	"github.com/antlr4-go/antlr/v4"
 	log "github.com/sirupsen/logrus"
@@ -76,21 +75,7 @@ func (b *ACSLBuilder) VisitLoop_assigns(ctx *acsl.Loop_assignsContext) interface
 		return nil
 	}
 
-	// \nothing
-	txt := ctx.GetText()
-	if strings.Contains(txt, `\nothing`) {
-		b.currLoop.Assigns = specir.LocationSet{Kind: specir.LocSetNothing, Specified: true}
-		return nil
-	}
-
-	locs := ctx.Locations()
-	vars := collectIdentifiers(locs)
-	if len(vars) == 0 {
-		b.currLoop.Assigns = specir.LocationSet{Kind: specir.LocSetVars, Specified: true, Vars: []string{txt}}
-		return nil
-	}
-
-	b.currLoop.Assigns = specir.LocationSet{Kind: specir.LocSetVars, Specified: true, Vars: unique(vars)}
+	b.setFrame(&b.currLoop.Assigns, b.locations(ctx.Locations(), b.blockSpan(ctx)), "loop assigns")
 	return nil
 }
 
