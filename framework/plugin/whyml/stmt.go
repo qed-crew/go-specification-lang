@@ -52,7 +52,7 @@ func (t *translator) assertsBetween(from, to token.Pos) []string {
 	var out []string
 	for _, a := range t.astData.Spec.Asserts {
 		if a.Span.Start >= lo && a.Span.End <= hi {
-			out = append(out, "assert { "+t.clause("assertion", a.Assertion, &specCtx{scope: t.fn.scope})+" };")
+			out = append(out, "assert { "+t.clause("assertion", a.Assertion, &specCtx{scope: t.fn.scope, assertion: true})+" };")
 		}
 	}
 	return out
@@ -152,11 +152,7 @@ func (t *translator) bindNew(id *ast.Ident, obj types.Object, value string) stri
 	if id.Name == "_" {
 		return fmt.Sprintf("let _ = %s in", value)
 	}
-	v := t.declare(id, obj)
-	if v.mutable {
-		return fmt.Sprintf("let ref %s = %s in", v.name, value)
-	}
-	return fmt.Sprintf("let %s = %s in", v.name, value)
+	return t.declare(id, obj).bind(value)
 }
 
 // define translates `x, y := e1, e2` (and `var x, y = e1, e2`): all right-hand
@@ -168,16 +164,12 @@ func (t *translator) define(lhs []ast.Expr, rhs []ast.Expr) []string {
 	if len(rhs) == 1 && len(lhs) > 1 {
 		values = t.destructure(rhs[0], len(lhs), &out)
 	} else {
-		for _, r := range rhs {
-			values = append(values, t.expr(r).s)
+		for i, r := range rhs {
+			values = append(values, t.value(r, t.info.TypeOf(lhs[i])).s)
 		}
 		if len(values) > 1 {
 			for i, v := range values {
-				if !isAtomic(v) {
-					tmp := t.tmp("r")
-					out = append(out, fmt.Sprintf("let %s = %s in", tmp, v))
-					values[i] = tmp
-				}
+				values[i] = t.capture(&out, "r", v)
 			}
 		}
 	}
@@ -188,7 +180,7 @@ func (t *translator) define(lhs []ast.Expr, rhs []ast.Expr) []string {
 			continue
 		}
 		// redeclared variable: plain assignment
-		out = append(out, fmt.Sprintf("%s <- %s;", t.varOf(id).name, values[i]))
+		out = append(out, t.variable(t.varOf(id)).write(values[i]))
 	}
 	return out
 }
@@ -208,67 +200,39 @@ func (t *translator) destructure(call ast.Expr, n int, out *[]string) []string {
 // usual order), then the assignments are carried out from left to right.
 func (t *translator) assign(s *ast.AssignStmt) []string {
 	t.checkOrder(append(append([]ast.Expr{}, s.Lhs...), s.Rhs...)...)
-	if len(s.Lhs) == 1 && len(s.Rhs) == 1 {
-		return []string{t.store(s.Lhs[0], t.expr(s.Rhs[0]), nil)}
-	}
 	if line, ok := t.swap(s); ok {
 		return []string{line}
 	}
 	var out []string
-	// phase 1
-	indexes := make([]*pexpr, len(s.Lhs))
-	for i, l := range s.Lhs {
-		if ix, ok := ast.Unparen(l).(*ast.IndexExpr); ok {
-			tmp := t.tmp("l")
-			out = append(out, fmt.Sprintf("let %s = %s in", tmp, t.expr(ix.Index).s))
-			indexes[i] = &pexpr{s: tmp}
-		}
+	var places []place
+	for _, lhs := range s.Lhs {
+		places = append(places, t.place(lhs, &out))
 	}
 	var values []string
-	if len(s.Rhs) == 1 {
-		values = t.destructure(s.Rhs[0], len(s.Lhs), &out)
+	if len(s.Rhs) == 1 && len(places) > 1 {
+		values = t.destructure(s.Rhs[0], len(places), &out)
 	} else {
-		for _, r := range s.Rhs {
-			tmp := t.tmp("r")
-			out = append(out, fmt.Sprintf("let %s = %s in", tmp, t.expr(r).s))
-			values = append(values, tmp)
+		for i, r := range s.Rhs {
+			value := t.value(r, t.info.TypeOf(s.Lhs[i])).s
+			if len(places) > 1 || len(out) > 0 || !isAtomic(value) {
+				value = t.capture(&out, "r", value)
+			}
+			values = append(values, value)
 		}
 	}
-	// phase 2
-	for i, l := range s.Lhs {
-		out = append(out, t.store(l, pexpr{s: values[i]}, indexes[i]))
+	for i, p := range places {
+		out = append(out, p.write(values[i]))
+	}
+	if len(out) == 1 {
+		return out
 	}
 	return beginEnd(out)
 }
 
-// store assigns a value to a variable or a slice element. index, if not nil,
-// is the already evaluated index of a slice element.
-func (t *translator) store(lhs ast.Expr, value pexpr, index *pexpr) string {
-	switch l := ast.Unparen(lhs).(type) {
-	case *ast.Ident:
-		if l.Name == "_" {
-			return fmt.Sprintf("let _ = %s in ();", value.s)
-		}
-		return fmt.Sprintf("%s <- %s;", t.varOf(l).name, value.s)
-	case *ast.IndexExpr:
-		if _, ok := sliceElem(t.typeOf(l.X)); !ok {
-			t.unsupported(l, "assignment to elements of %s is not supported", t.typeOf(l.X))
-		}
-		idx := t.expr(l.Index)
-		if index != nil {
-			idx = *index
-		}
-		return t.sliceSet(l, t.expr(l.X), idx, value) + ";"
-	default:
-		t.unsupported(lhs, "assignment to %s is not supported", types.ExprString(lhs))
-	}
-	return ""
-}
-
-// swap recognises `a[i], a[j] = a[j], a[i]` and uses ArraySwap.swap, whose
+// swap recognises `a[i], a[j] = a[j], a[i]` and uses a checked swap, whose
 // postcondition (exchange) lets the provers conclude permutation properties.
 func (t *translator) swap(s *ast.AssignStmt) (string, bool) {
-	if len(s.Lhs) != 2 || len(s.Rhs) != 2 {
+	if t.fn.reads != nil || len(s.Lhs) != 2 || len(s.Rhs) != 2 {
 		return "", false
 	}
 	l0, ok0 := ast.Unparen(s.Lhs[0]).(*ast.IndexExpr)
@@ -294,7 +258,10 @@ func (t *translator) swap(s *ast.AssignStmt) (string, bool) {
 	if !same(l0.Index, r1.Index) || !same(l1.Index, r0.Index) || !t.pure(l0.Index) || !t.pure(l1.Index) {
 		return "", false
 	}
-	return t.apply("swap", t.loc(s), pexpr{s: t.varOf(base).name}, t.expr(l0.Index), t.expr(l1.Index)).s + ";", true
+	l := t.layout(t.typeOf(base), base)
+	l.sliceOps.swap = true
+	t.mem.permutation = true
+	return t.apply("go_swap_"+l.name+" go_h", t.loc(s), t.expr(base), t.expr(l0.Index), t.expr(l1.Index)).s + ";", true
 }
 
 // pure reports whether an expression has no calls (its value is the same
@@ -330,36 +297,23 @@ func (t *translator) opAssign(s *ast.AssignStmt) []string {
 	return t.update(s.Lhs[0], func(old pexpr) pexpr { return t.arithOp(op, old, y, s) })
 }
 
-// update stores f(old value) into a variable or slice element.
+// update captures the location once, including calls in pointer and index operands.
 func (t *translator) update(lhs ast.Expr, f func(pexpr) pexpr) []string {
-	switch l := ast.Unparen(lhs).(type) {
-	case *ast.Ident:
-		v := t.varOf(l)
-		return []string{fmt.Sprintf("%s <- %s;", v.name, f(pexpr{s: v.name}).s)}
-	case *ast.IndexExpr:
-		idx := t.expr(l.Index)
-		var out []string
-		if !isAtomic(idx.s) {
-			tmp := t.tmp("l")
-			out = append(out, fmt.Sprintf("let %s = %s in", tmp, idx.s))
-			idx = pexpr{s: tmp}
-		}
-		base := t.expr(l.X)
-		old := pexpr{s: "(" + withLoc(t.loc(l), base.s+"["+idx.s+"]") + ")"}
-		out = append(out, t.sliceSet(l, base, idx, f(old))+";")
-		return beginEnd(out)
-	default:
-		t.unsupported(lhs, "assignment to %s is not supported", types.ExprString(lhs))
+	var out []string
+	p := t.place(lhs, &out)
+	if p.addr != "" && t.fn.reads != nil {
+		out = append(out, strings.TrimSpace(t.checkRead(lhs, t.layout(t.typeOf(lhs), lhs), p.addr)))
 	}
-	return nil
-}
-
-// sliceSet renders the store a[i] <- v (operands already translated).
-func (t *translator) sliceSet(at ast.Node, base, idx, value pexpr) string {
-	loc := t.loc(at)
-	return t.combine(func(ops []string) string {
-		return "(" + withLoc(loc, "("+ops[0]+"["+ops[1]+"] <- "+ops[2]+")") + ")"
-	}, base, idx, value).s
+	v := f(pexpr{s: p.read})
+	value := v.s
+	if v.call {
+		value = t.capture(&out, "r", value)
+	}
+	out = append(out, p.write(value))
+	if len(out) == 1 {
+		return out
+	}
+	return beginEnd(out)
 }
 
 func (t *translator) exprStmt(s *ast.ExprStmt) []string {
@@ -383,32 +337,42 @@ func (t *translator) exprStmt(s *ast.ExprStmt) []string {
 
 func (t *translator) returnStmt(s *ast.ReturnStmt) []string {
 	fs := t.fn
+	checks := t.leavingLoops(nil, false)
 	switch {
 	case len(fs.resTypes) == 0:
-		return []string{"(return ());"}
+		return append(checks, "(return ());")
 	case len(s.Results) == 0:
 		// bare return with named results
 		var names []string
 		for _, v := range fs.results {
-			names = append(names, v.name)
+			names = append(names, t.variable(v).read)
 		}
-		return []string{"(return " + tupleOf(names) + ");"}
-	case len(s.Results) == 1:
-		t.checkOrder(s.Results[0])
-		return []string{"(return " + t.expr(s.Results[0]).s + ");"}
+		return append(checks, "(return "+tupleOf(names)+");")
 	}
 	t.checkOrder(s.Results...)
-	var out []string
-	var vals []string
-	for _, r := range s.Results {
-		v := t.expr(r)
-		if !isAtomic(v.s) {
-			tmp := t.tmp("r")
-			out = append(out, fmt.Sprintf("let %s = %s in", tmp, v.s))
-			v.s = tmp
-		}
-		vals = append(vals, v.s)
+	// Explicit return expressions are assigned to the named results before
+	// returning. A caller can observe that assignment through a returned alias.
+	promoted := false
+	for _, v := range fs.results {
+		promoted = promoted || v.cell != nil
 	}
+	if len(s.Results) == 1 && !promoted && len(checks) == 0 {
+		return []string{"(return " + t.value(s.Results[0], fs.resTypes[0]).s + ");"}
+	}
+	var out, vals []string
+	if len(s.Results) == 1 && len(fs.resTypes) > 1 {
+		vals = t.destructure(s.Results[0], len(fs.resTypes), &out)
+	} else {
+		for i, r := range s.Results {
+			vals = append(vals, t.capture(&out, "r", t.value(r, fs.resTypes[i]).s))
+		}
+	}
+	for i, v := range fs.results {
+		if v.cell != nil {
+			out = append(out, t.variable(v).write(vals[i]))
+		}
+	}
+	out = append(out, checks...)
 	out = append(out, "(return "+tupleOf(vals)+");")
 	if len(out) > 1 {
 		return beginEnd(out)
@@ -465,6 +429,23 @@ func (t *translator) innermostLoop() *target {
 	return nil
 }
 
+// Why3 checks loop invariants on back edges. Other exits need explicit
+// checks, including loops crossed by a labeled break or continue.
+func (t *translator) leavingLoops(to *target, continuing bool) []string {
+	var checks []string
+	for i := len(t.fn.targets) - 1; i >= 0; i-- {
+		tg := t.fn.targets[i]
+		if tg == to && continuing {
+			break
+		}
+		checks = append(checks, tg.exitChecks...)
+		if tg == to {
+			break
+		}
+	}
+	return checks
+}
+
 func (t *translator) branch(s *ast.BranchStmt) []string {
 	find := func(loopOnly bool) *target {
 		for i := len(t.fn.targets) - 1; i >= 0; i-- {
@@ -485,14 +466,15 @@ func (t *translator) branch(s *ast.BranchStmt) []string {
 	switch s.Tok {
 	case token.BREAK:
 		tg := find(false)
+		checks := t.leavingLoops(tg, false)
 		if tg.isLoop && tg == t.innermostLoop() {
-			return []string{"break;"}
+			return append(checks, "break;")
 		}
 		// break in a switch leaves the switch; break L leaves an outer loop
 		if tg.breakExc == "" {
 			tg.breakExc = t.newException("Break")
 		}
-		return []string{"(raise " + tg.breakExc + ");"}
+		return append(checks, "(raise "+tg.breakExc+");")
 	case token.CONTINUE:
 		tg := find(true)
 		if tg == t.innermostLoop() && !tg.hasPost {
@@ -503,15 +485,18 @@ func (t *translator) branch(s *ast.BranchStmt) []string {
 		if tg.contExc == "" {
 			tg.contExc = t.newException("Continue")
 		}
-		return []string{"(raise " + tg.contExc + ");"}
+		return append(t.leavingLoops(tg, true), "(raise "+tg.contExc+");")
 	}
 	t.unsupported(s, "%s is not supported", s.Tok)
 	return nil
 }
 
 // loopAnnotations renders the invariants and the variant of a loop.
-func (t *translator) loopAnnotations(loop ast.Stmt, extra []string, autoVariant string) []string {
+func (t *translator) loopAnnotations(loop ast.Stmt, extra []string, autoVariant string, pre *[]string, tg *target) []string {
 	out := extra
+	if t.mem.heap[t.fn.decl.obj] {
+		out = append(out, "invariant { [@expl:monotone allocation] (old go_h).go_next <= go_h.go_next }")
+	}
 	var spec *specir.LoopSpec
 	if info := t.astData.TryGetNodeInfo(loop); info != nil {
 		spec = info.LoopSpec
@@ -521,14 +506,17 @@ func (t *translator) loopAnnotations(loop ast.Stmt, extra []string, autoVariant 
 		for _, inv := range spec.Invariants {
 			out = append(out, "invariant { "+t.clause("loop invariant", inv, c)+" }")
 		}
+		if f := t.frame(spec.Assigns, t.fn.scope); f != nil {
+			label := t.fresh("LoopEntry")
+			*pre = append(*pre, "label "+label+" in")
+			out = append(out, t.loopFrame(f, label, tg)...)
+		}
 		if spec.Variant != nil {
 			v := t.term(spec.Variant, c)
 			out = append(out, fmt.Sprintf("variant { %s [@expl:loop variant] %s }", t.specLoc(spec.Variant.GetSpan()), t.asInt(v, spec.Variant)))
 			autoVariant = ""
 		}
-		if spec.Assigns.Kind != specir.LocSetNothing || len(spec.Assigns.Vars) > 0 {
-			t.warn(loop, "loop assigns clauses are not translated")
-		}
+
 	}
 	if autoVariant != "" {
 		out = append(out, "variant { "+autoVariant+" }")
@@ -563,6 +551,16 @@ func (t *translator) forStmt(s *ast.ForStmt, label string) []string {
 	t.pushScope()
 	defer t.popScope()
 	var out []string
+	var iteration []types.Object
+	if init, ok := s.Init.(*ast.AssignStmt); ok && init.Tok == token.DEFINE {
+		for _, x := range init.Lhs {
+			id := x.(*ast.Ident)
+			if obj := t.info.Defs[id]; id.Name != "_" && (t.fn.promoted[obj] || t.mem.specCells[obj]) {
+				t.fn.iteration[obj] = true
+				iteration = append(iteration, obj)
+			}
+		}
+	}
 	if s.Init != nil {
 		out = append(out, t.stmt(s.Init)...)
 	}
@@ -570,53 +568,85 @@ func (t *translator) forStmt(s *ast.ForStmt, label string) []string {
 	if s.Cond != nil {
 		cond = t.expr(s.Cond).s
 	}
-	annots := t.loopAnnotations(s, nil, "")
-	tg := &target{isLoop: true, label: label, hasPost: s.Post != nil}
+	tg := &target{isLoop: true, label: label, hasPost: s.Post != nil || len(iteration) > 0}
+	annots := t.loopAnnotations(s, nil, "", &out, tg)
 	t.pushTarget(tg)
 	body := t.block(s.Body.List, s.Body.Lbrace, s.Body.Rbrace)
 	t.popTarget()
+	// Go 1.22 creates the next iteration's variables before running post.
 	var post []string
+	for _, obj := range iteration {
+		v := t.fn.vars[obj]
+		post = append(post, v.name+" <- "+v.cell.allocate(v.cell.load(v.name))+";")
+	}
 	if s.Post != nil {
-		post = t.stmt(s.Post)
+		post = append(post, t.stmt(s.Post)...)
 	}
 	out = append(out, loopLines(cond, annots, body, post, tg)...)
+	if s.Cond != nil && !t.pure(s.Cond) {
+		// The final false condition may itself have mutated the heap.
+		out = append(out, tg.exitChecks...)
+	}
 	if s.Init != nil || tg.breakExc != "" {
 		return beginEnd(out)
 	}
 	return out
 }
 
-// rangeStmt translates `for i, v := range x` over a slice or an integer
-// (Go 1.22). The range expression is evaluated once; i counts from 0 to
-// len(x). The translation adds the invariant 0 <= i <= len(x) and the
-// variant len(x) - i.
+// rangeStmt translates integer, array, pointer-to-array and slice ranges.
+// It freezes the iteration count and the array value or slice header.
 func (t *translator) rangeStmt(s *ast.RangeStmt, label string) []string {
-	if s.Tok == token.ASSIGN {
-		t.unsupported(s, "range loops assigning existing variables are not supported; use :=")
-	}
 	t.pushScope()
 	defer t.popScope()
 	var out []string
 
 	xt := t.typeOf(s.X)
 	n := t.tmp("n")
-	if _, isSlice := sliceElem(xt); isSlice {
-		x := t.expr(s.X)
-		if !isAtomic(x.s) {
-			tmp := t.tmp("rng")
-			out = append(out, fmt.Sprintf("let %s = %s in", tmp, x.s))
-			x.s = tmp
+	switch a := xt.Underlying().(type) {
+	case *types.Slice:
+		x := t.capture(&out, "rng", t.expr(s.X).s)
+		out = append(out, fmt.Sprintf("let %s = %s.go_len in", n, x))
+		read := func(i string) string {
+			l := t.layout(xt, s.X)
+			if t.fn.reads != nil {
+				return t.checkedLoad(s.X, l.elem.elem, fmt.Sprintf("(%s %s %s %s)", t.loc(s.X), l.elementAddress(), x, i))
+			}
+			return fmt.Sprintf("(%s %s go_h %s %s)", t.loc(s.X), l.get(), x, i)
 		}
-		out = append(out, fmt.Sprintf("let %s = length %s in", n, x.s))
-		elemRead := func(i string) string { return fmt.Sprintf("%s[%s]", x.s, i) }
-		return t.rangeLoop(s, label, out, n, elemRead)
+		return t.rangeLoop(s, label, out, n, read)
+	case *types.Array:
+		// With at most one iteration variable a constant length suppresses
+		// evaluation, even for an expression like *nilArrayPointer.
+		if blank(s.Value) && t.pure(s.X) {
+			out = append(out, fmt.Sprintf("let %s = %d in", n, a.Len()))
+			return t.rangeLoop(s, label, out, n, nil)
+		}
+		// A single immutable snapshot is the Go range copy.
+		x := t.capture(&out, "rng", t.expr(s.X).s)
+		out = append(out, fmt.Sprintf("let %s = %d in", n, a.Len()))
+		return t.rangeLoop(s, label, out, n, func(i string) string { return "(M.get " + x + " " + i + ")" })
+	case *types.Pointer:
+		if arr, ok := a.Elem().Underlying().(*types.Array); ok {
+			if blank(s.Value) && t.pure(s.X) {
+				out = append(out, fmt.Sprintf("let %s = %d in", n, arr.Len()))
+				return t.rangeLoop(s, label, out, n, nil)
+			}
+			x := t.capture(&out, "rng", t.expr(s.X).s)
+			out = append(out, fmt.Sprintf("let %s = %d in", n, arr.Len()))
+			return t.rangeLoop(s, label, out, n, func(i string) string { return "(M.get " + t.deref(pexpr{s: x}, a.Elem(), s.X).s + " " + i + ")" })
+		}
 	}
 	if isInteger(xt) {
-		out = append(out, fmt.Sprintf("let %s = %s in", n, t.expr(s.X).s))
+		out = append(out, fmt.Sprintf("let %s = (let go_n = %s in if go_n > 0 then go_n else 0) in", n, t.expr(s.X).s))
 		return t.rangeLoop(s, label, out, n, nil)
 	}
 	t.unsupported(s, "range over %s is not supported", xt)
 	return nil
+}
+
+func blank(e ast.Expr) bool {
+	id, ok := e.(*ast.Ident)
+	return e == nil || ok && id.Name == "_"
 }
 
 // rangeLoop emits the counting loop of a range statement. n is the (already
@@ -624,31 +654,50 @@ func (t *translator) rangeStmt(s *ast.RangeStmt, label string) []string {
 // an index.
 func (t *translator) rangeLoop(s *ast.RangeStmt, label string, out []string, n string, elemRead func(string) string) []string {
 	var counter string
-	if id, ok := s.Key.(*ast.Ident); ok && id.Name != "_" {
+	var key *ast.Ident
+	if id, ok := s.Key.(*ast.Ident); s.Tok == token.DEFINE && ok && id.Name != "_" {
 		obj := t.info.Defs[id]
-		if t.fn.assigned[obj] {
-			t.unsupported(id, "assigning the range variable %s in the loop body is not supported", id.Name)
+		if t.fn.assigned[obj] || t.fn.promoted[obj] || t.mem.specCells[obj] {
+			key = id
+			counter = t.tmp("i")
+			t.fn.scope.names[id.Name] = &varInfo{name: counter, typ: obj.Type()}
+		} else {
+			counter = t.declare(id, obj).name
 		}
-		v := t.declare(id, obj)
-		v.mutable = true
-		counter = v.name
 	} else {
 		counter = t.tmp("i")
 	}
 	out = append(out, fmt.Sprintf("let ref %s = 0 in", counter))
+	tg := &target{isLoop: true, label: label, hasPost: true}
 	annots := t.loopAnnotations(s, []string{
 		fmt.Sprintf("invariant { [@expl:range index] 0 <= %s <= %s }", counter, n),
-	}, fmt.Sprintf("%s - %s", n, counter))
+	}, fmt.Sprintf("%s - %s", n, counter), &out, tg)
 
-	tg := &target{isLoop: true, label: label, hasPost: true}
 	t.pushTarget(tg)
 	t.pushScope()
 	var body []string
-	if id, ok := s.Value.(*ast.Ident); ok && id.Name != "_" {
-		if elemRead == nil {
-			t.unsupported(id, "range over an integer has no value variable")
+	if s.Tok == token.ASSIGN {
+		var dst []place
+		var vals []string
+		if !blank(s.Key) {
+			dst = append(dst, t.place(s.Key, &body))
+			vals = append(vals, counter)
 		}
-		body = append(body, t.bindNew(id, t.info.Defs[id], elemRead(counter)))
+		if !blank(s.Value) {
+			dst = append(dst, t.place(s.Value, &body))
+			vals = append(vals, t.capture(&body, "elem", elemRead(counter)))
+		}
+		for i, p := range dst {
+			body = append(body, p.write(vals[i]))
+		}
+	} else {
+		if key != nil {
+			body = append(body, t.bindNew(key, t.info.Defs[key], counter))
+		}
+		if !blank(s.Value) {
+			id := s.Value.(*ast.Ident)
+			body = append(body, t.bindNew(id, t.info.Defs[id], elemRead(counter)))
+		}
 	}
 	body = append(body, t.block(s.Body.List, s.Body.Lbrace, s.Body.Rbrace)...)
 	t.popScope()
@@ -709,10 +758,23 @@ func (t *translator) switchStmt(s *ast.SwitchStmt, label string) []string {
 				conds = append(conds, fmt.Sprintf("(if %s then %s else not %s)", tag, v, v))
 				continue
 			}
-			if !isInteger(tagType) {
-				t.unsupported(s.Tag, "switch on %s is not supported", tagType)
+			if !t.info.Types[e].IsNil() && ambiguousEquality(tagType) {
+				t.unsupported(e, "comparison of pointers to zero-size variables is implementation-dependent")
 			}
-			conds = append(conds, t.infix("=", "", pexpr{s: tag}, t.expr(e)).s)
+			l, r := pexpr{s: tag}, t.value(e, tagType)
+			switch tagType.Underlying().(type) {
+			case *types.Pointer:
+				conds = append(conds, t.apply("go_equal", "", l, r).s)
+			case *types.Slice:
+				conds = append(conds, "(go_equal "+tag+".go_base None)")
+			case *types.Struct, *types.Array:
+				conds = append(conds, t.apply(t.equality(tagType, s.Tag), "", l, r).s)
+			default:
+				if !isInteger(tagType) {
+					t.unsupported(s.Tag, "switch on %s is not supported", tagType)
+				}
+				conds = append(conds, t.infix("=", "", l, r).s)
+			}
 		}
 		arms = append(arms, arm{cond: strings.Join(conds, " || "), body: body})
 	}

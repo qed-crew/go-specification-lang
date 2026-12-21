@@ -7,8 +7,10 @@
 //     overflow (wrap-around) and conversions between integer types are not
 //     modelled yet; `/` truncates towards zero and `%` has the sign of the
 //     dividend (int.ComputerDivision, as in Go);
-//   - division by zero, out-of-range indexing and explicit panics are run-time
-//     panics, which become proof obligations;
+//   - structs and fixed arrays are immutable values. Pointers and slice
+//     headers refer to a shared, typed heap threaded through calls;
+//   - division by zero, nil dereferences, invalid bounds and explicit panics
+//     become proof obligations;
 //   - function calls in an expression are evaluated left to right; WhyML
 //     leaves the order of evaluation of application arguments to the
 //     implementation, so operands containing calls are let-bound in Go order;
@@ -71,11 +73,11 @@ type translator struct {
 	info    *types.Info
 	opts    Options
 
-	usesSlices bool
+	mem memory
 
 	diags      []Diagnostic
 	exceptions []string
-	funcNames  map[*types.Func]string
+	functions  map[*types.Func]*funcDecl
 	globalUsed map[string]bool
 
 	logicNames map[string]string // ACSL logic declaration -> WhyML name
@@ -89,7 +91,7 @@ func Translate(astData *data.ASTData, opts Options) (*Result, error) {
 		astData:    astData,
 		fset:       astData.FileSet,
 		opts:       opts,
-		funcNames:  map[*types.Func]string{},
+		functions:  map[*types.Func]*funcDecl{},
 		globalUsed: map[string]bool{},
 		logicNames: map[string]string{},
 	}
@@ -189,6 +191,9 @@ func lident(name string) string {
 		r[0] = unicode.ToLower(r[0])
 		name = string(r)
 	}
+	if strings.HasPrefix(name, "go_") {
+		name = "user_" + name
+	}
 	if whymlKeywords[name] {
 		name += "_"
 	}
@@ -284,13 +289,13 @@ func (t *translator) module() string {
 			continue
 		}
 		f := &funcDecl{decl: fd, obj: obj, name: t.freshGlobal(lident(fd.Name.Name))}
-		t.funcNames[obj] = f.name
+		t.functions[obj] = f
 		funcs = append(funcs, f)
 	}
 
-	logic := t.logicDecls()
-
 	groups := t.callGroups(funcs)
+	t.initMemory(groups)
+	logic := t.logicDecls()
 	diverging := t.divergingFuncs(funcs, groups)
 
 	var bodies []string
@@ -304,11 +309,8 @@ func (t *translator) module() string {
 	// mach.int.Int: int.Int, int.ComputerDivision, and program division and
 	// modulo that require a non-zero divisor.
 	sb.WriteString("  use mach.int.Int\n")
-	if t.usesSlices {
-		sb.WriteString("  use array.Array\n")
-		sb.WriteString("  use array.ArraySwap\n")
-		sb.WriteString("  use array.ArrayExchange\n")
-		sb.WriteString("  use array.ArrayPermut\n")
+	if prelude := t.mem.declarations(); prelude != "" {
+		sb.WriteString(indentLines(prelude, "  "))
 	}
 	sb.WriteString("\n")
 	for _, e := range t.exceptions {

@@ -41,7 +41,10 @@ func parseAndBind(t *testing.T, path string) *data.ASTData {
 		t.Fatal(err)
 	}
 	blocks := front.CollectRawBlocks(astData.FileSet, astData.File, path)
-	spec, _ := front.BuildSpecModule(blocks)
+	spec, err := front.BuildSpecModule(blocks)
+	if err != nil {
+		t.Fatal(err)
+	}
 	astData, err = bind.Bind(astData, spec)
 	if err != nil {
 		t.Fatal(err)
@@ -71,7 +74,7 @@ func TestOperandsWithoutCallsAreNotBound(t *testing.T) {
 	got, _ := translateSource(t, `package p
 func g(a []int, i int) int { return a[i] + i*2 }
 `)
-	assertContains(t, got, "(return ((a[i]) + (i * 2)))")
+	assertContains(t, got, "(return ((go_get_slice go_h a i) + (i * 2)))")
 }
 
 func TestContinueRunsPostStatement(t *testing.T) {
@@ -156,14 +159,14 @@ func g(a []int, i int) {
 }
 `)
 	// a[i] uses the value of i before the assignment i = 1.
-	assertContains(t, got, "let l1 = i1 in", "i1 <- r2;", "(a[l1] <- r3)")
+	assertContains(t, got, "let at1 = (go_at_slice a i1) in", "i1 <- r2;", "go_h <- go_store_int go_h at1 r3;")
 }
 
 func TestSwapUsesExchange(t *testing.T) {
 	got, _ := translateSource(t, `package p
 func g(a []int, i, j int) { a[i], a[j] = a[j], a[i] }
 `)
-	assertContains(t, got, "(swap a i j);")
+	assertContains(t, got, "(go_swap_slice go_h a i j);", "ensures { exchange (go_view")
 }
 
 func TestMutableParameter(t *testing.T) {
@@ -236,8 +239,8 @@ func sum(a []int) int {
 	return s
 }
 `)
-	assertContains(t, got, "let n1 = length a in", "invariant { [@expl:range index] 0 <= i2 <= n1 }",
-		"variant { n1 - i2 }", "let v = a[i2] in", "i2 <- i2 + 1;")
+	assertContains(t, got, "let rng2 = a in", "let n1 = rng2.go_len in", "invariant { [@expl:range index] 0 <= i3 <= n1 }",
+		"variant { n1 - i3 }", "let v = (go_get_slice go_h rng2 i3) in", "i3 <- i3 + 1;")
 }
 
 func TestUnsupportedIsReported(t *testing.T) {
@@ -273,6 +276,11 @@ func TestWhyMLDemos(t *testing.T) {
 		unproved  int
 		wantLines []string
 	}{
+		{"memory/values.go", 0, nil},
+		{"memory/pointers.go", 0, nil},
+		{"memory/frames.go", 0, nil},
+		{"memory/slices.go", 0, nil},
+		{"memory/invalid.go", 9, []string{"9:", "16:", "25:", "30:", "34:", "37:", "40:", "55:", "60:"}},
 		{"sort/insertion_sort.go", 0, nil},
 		{"success/control_flow.go", 0, nil},
 		{"failure/failures.go", 9, []string{"13:", "36:", "47:", "55:", "61:", "67:", "90:", "106:"}},
@@ -300,6 +308,9 @@ func TestWhyMLDemos(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if len(goals) == 0 {
+				t.Fatal("expected verification conditions")
+			}
 			var failed []string
 			for _, g := range goals {
 				if !g.Proved {
@@ -325,7 +336,8 @@ func TestWhyMLDemos(t *testing.T) {
 //	./build/framework file --plugin whyml ../whyml-demo/sort/insertion_sort.go
 func TestDemoModulesUpToDate(t *testing.T) {
 	demo, _ := filepath.Abs("../../../whyml-demo")
-	for _, name := range []string{"sort/insertion_sort", "success/control_flow", "failure/failures"} {
+	for _, name := range []string{"sort/insertion_sort", "success/control_flow", "failure/failures",
+		"memory/values", "memory/pointers", "memory/frames", "memory/slices", "memory/invalid"} {
 		t.Run(name, func(t *testing.T) {
 			src := filepath.Join(demo, name+".go")
 			want, err := os.ReadFile(filepath.Join(demo, name+".mlw"))

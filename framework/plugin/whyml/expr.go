@@ -21,7 +21,7 @@ type pexpr struct {
 
 // combine builds an expression from operands. WhyML does not fix the
 // evaluation order of operands, so when an operand calls a Go function, the
-// non-atomic operands are first let-bound from left to right: Go orders the
+// operands are first let-bound from left to right: Go orders the
 // calls that way, and reading the other operands left to right is one of the
 // orders that Go allows for them. build receives the operand texts.
 func (t *translator) combine(build func(ops []string) string, args ...pexpr) pexpr {
@@ -30,23 +30,15 @@ func (t *translator) combine(build func(ops []string) string, args ...pexpr) pex
 		anyCall = anyCall || a.call
 	}
 	strs := make([]string, len(args))
-	nonAtomic := 0
 	for i, a := range args {
 		strs[i] = a.s
-		if !isAtomic(a.s) {
-			nonAtomic++
-		}
 	}
-	if !anyCall || nonAtomic < 2 {
+	if !anyCall || len(args) < 2 {
 		return pexpr{s: build(strs), call: anyCall}
 	}
 	var lets []string
 	for i, a := range args {
-		if !isAtomic(a.s) {
-			tmp := t.tmp("o")
-			lets = append(lets, fmt.Sprintf("let %s = %s in", tmp, a.s))
-			strs[i] = tmp
-		}
+		strs[i] = t.capture(&lets, "o", a.s)
 	}
 	return pexpr{s: "(" + strings.Join(lets, " ") + " " + build(strs) + ")", call: anyCall}
 }
@@ -103,7 +95,13 @@ func (t *translator) expr(e ast.Expr) pexpr {
 		if _, isNil := t.info.Uses[e].(*types.Nil); isNil {
 			t.unsupported(e, "nil is not supported")
 		}
-		return pexpr{s: t.varOf(e).name}
+		return pexpr{s: t.variable(t.varOf(e)).read}
+	case *ast.StarExpr:
+		return t.deref(t.expr(e.X), t.typeOf(e), e)
+	case *ast.SelectorExpr:
+		return t.selector(e)
+	case *ast.SliceExpr:
+		return t.sliceExpr(e)
 	case *ast.BinaryExpr:
 		return t.binary(e)
 	case *ast.UnaryExpr:
@@ -181,7 +179,30 @@ func (t *translator) arithOp(op token.Token, x, y pexpr, at ast.Node) pexpr {
 
 func (t *translator) comparison(op token.Token, x, y ast.Expr, at ast.Node) pexpr {
 	xt := t.typeOf(x)
-	l, r := t.expr(x), t.expr(y)
+	if t.info.Types[x].IsNil() {
+		xt = t.typeOf(y)
+	}
+	if !t.info.Types[x].IsNil() && !t.info.Types[y].IsNil() && ambiguousEquality(xt) {
+		t.unsupported(at, "comparison of pointers to zero-size variables is implementation-dependent")
+	}
+	l, r := t.value(x, xt), t.value(y, xt)
+	switch xt.Underlying().(type) {
+	case *types.Array, *types.Struct, *types.Pointer, *types.Slice:
+		fn := "go_equal"
+		switch xt.Underlying().(type) {
+		case *types.Array, *types.Struct:
+			fn = t.equality(xt, at)
+		}
+		if _, ok := sliceElem(xt); ok {
+			l.s = "(" + l.s + ").go_base"
+			r.s = "(" + r.s + ").go_base"
+		}
+		eq := t.apply(fn, "", l, r)
+		if op == token.NEQ {
+			eq.s = "(not " + eq.s + ")"
+		}
+		return eq
+	}
 	if isBool(xt) {
 		var s string
 		switch op {
@@ -208,6 +229,8 @@ func (t *translator) comparison(op token.Token, x, y ast.Expr, at ast.Node) pexp
 
 func (t *translator) unary(e *ast.UnaryExpr) pexpr {
 	switch e.Op {
+	case token.AND:
+		return t.address(e.X)
 	case token.NOT:
 		x := t.expr(e.X)
 		return pexpr{s: "(not " + x.s + ")", call: x.call}
@@ -223,17 +246,6 @@ func (t *translator) unary(e *ast.UnaryExpr) pexpr {
 	return pexpr{}
 }
 
-func (t *translator) index(e *ast.IndexExpr) pexpr {
-	if _, ok := sliceElem(t.typeOf(e.X)); !ok {
-		t.unsupported(e, "indexing values of type %s is not supported", t.typeOf(e.X))
-	}
-	t.requireInteger(e.Index)
-	loc := t.loc(e)
-	return t.combine(func(ops []string) string {
-		return "(" + withLoc(loc, ops[0]+"["+ops[1]+"]") + ")"
-	}, t.expr(e.X), t.expr(e.Index))
-}
-
 func (t *translator) callExpr(e *ast.CallExpr) pexpr {
 	if tv := t.info.Types[e.Fun]; tv.IsType() {
 		return t.conversion(e)
@@ -244,7 +256,7 @@ func (t *translator) callExpr(e *ast.CallExpr) pexpr {
 		}
 	}
 	callee := t.calledFunc(e)
-	name, ok := t.funcNames[callee]
+	f, ok := t.functions[callee]
 	if !ok {
 		t.unsupported(e, "call of %s is not supported", types.ExprString(e.Fun))
 	}
@@ -254,13 +266,28 @@ func (t *translator) callExpr(e *ast.CallExpr) pexpr {
 		}
 	}
 	var args []pexpr
-	for _, a := range e.Args {
-		args = append(args, t.expr(a))
+	sig := callee.Type().(*types.Signature)
+	if sig.Variadic() {
+		t.unsupported(e, "variadic calls are not supported")
+	}
+	name := f.name
+	if t.mem.heap[callee] {
+		name += " go_h"
+	}
+	for i, a := range e.Args {
+		args = append(args, t.value(a, sig.Params().At(i).Type()))
+	}
+	var checks []string
+	if t.mem.heap[callee] && t.fn.reads != nil {
+		checks = t.callReads(e, f, args)
 	}
 	if len(args) == 0 {
 		args = []pexpr{{s: "()"}}
 	}
 	res := t.apply(name, t.loc(e), args...)
+	if len(checks) != 0 {
+		res.s = "(" + strings.Join(checks, " ") + " " + res.s + ")"
+	}
 	res.call = true
 	return res
 }
@@ -272,6 +299,9 @@ func (t *translator) conversion(e *ast.CallExpr) pexpr {
 		t.unsupported(e, "malformed conversion")
 	}
 	to, from := t.typeOf(e), t.typeOf(e.Args[0])
+	if t.info.Types[e.Args[0]].IsNil() || types.Identical(to.Underlying(), from.Underlying()) {
+		return t.value(e.Args[0], to)
+	}
 	if isBool(to) && isBool(from) || isInteger(to) && isInteger(from) {
 		return t.expr(e.Args[0])
 	}
@@ -281,45 +311,35 @@ func (t *translator) conversion(e *ast.CallExpr) pexpr {
 
 func (t *translator) builtin(name string, e *ast.CallExpr) pexpr {
 	switch name {
-	case "len":
-		if _, ok := sliceElem(t.typeOf(e.Args[0])); !ok {
-			t.unsupported(e, "len of %s is not supported", t.typeOf(e.Args[0]))
-		}
-		return t.apply("length", "", t.expr(e.Args[0]))
+	case "len", "cap":
+		return t.sizeOf(e, name)
 	case "make":
-		elem, ok := sliceElem(t.typeOf(e))
-		if !ok || len(e.Args) < 2 {
-			t.unsupported(e, "make is only supported for slices with a length")
+		return t.makeSlice(e)
+	case "new":
+		ty := t.typeOf(e).Underlying().(*types.Pointer).Elem()
+		return t.allocate(ty, e, t.zeroValue(ty, e))
+	case "copy":
+		if _, ok := sliceElem(t.typeOf(e.Args[1])); !ok {
+			t.unsupported(e, "copy from a string is not supported")
 		}
-		if len(e.Args) > 2 {
-			t.warn(e, "slice capacity is not modelled")
+		l := t.layout(t.typeOf(e.Args[0]), e)
+		l.sliceOps.copy = true
+		if t.fn.reads != nil {
+			var lines []string
+			dst := t.capture(&lines, "dst", t.expr(e.Args[0]).s)
+			src := t.capture(&lines, "src", t.expr(e.Args[1]).s)
+			lines = append(lines, t.readInterval(e, l, src, "go_i < "+dst+".go_len"))
+			return pexpr{s: fmt.Sprintf("(%s (%s go_copy_%s go_h %s %s))", strings.Join(lines, " "), t.loc(e), l.name, dst, src), call: true}
 		}
-		zero := pexpr{s: t.zeroValue(elem, e)}
-		return t.apply("Array.make", t.loc(e), t.expr(e.Args[1]), zero)
+		res := t.apply("go_copy_"+l.name+" go_h", t.loc(e), t.expr(e.Args[0]), t.expr(e.Args[1]))
+		res.call = true
+		return res
+	case "append":
+		return t.appendSlice(e)
 	default:
 		t.unsupported(e, "built-in function %s is not supported", name)
 	}
 	return pexpr{}
-}
-
-// compositeLit translates a slice literal []T{e1, ..., en}.
-func (t *translator) compositeLit(e *ast.CompositeLit) pexpr {
-	elem, ok := sliceElem(t.typeOf(e))
-	if !ok {
-		t.unsupported(e, "composite literals of type %s are not supported", t.typeOf(e))
-	}
-	s := t.tmp("lit")
-	parts := []string{fmt.Sprintf("let %s = Array.make %d %s in", s, len(e.Elts), t.zeroValue(elem, e))}
-	call := false
-	for i, el := range e.Elts {
-		if _, keyed := el.(*ast.KeyValueExpr); keyed {
-			t.unsupported(el, "keyed slice literals are not supported")
-		}
-		v := t.expr(el)
-		call = call || v.call
-		parts = append(parts, fmt.Sprintf("%s[%d] <- %s;", s, i, v.s))
-	}
-	return pexpr{s: "(" + strings.Join(parts, " ") + " " + s + ")", call: call}
 }
 
 // checkOrder warns about expressions whose result depends on the evaluation
